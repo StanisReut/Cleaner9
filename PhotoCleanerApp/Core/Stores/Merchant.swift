@@ -25,11 +25,74 @@ final class Merchant: PurchaseService {
     private(set) var prices: [ProductID: String] = [:]
     private(set) var plans: [ProductID: PlanDisplay] = [:]
     private var products: [ProductID: Product] = [:]
+    private var productsByRawID: [String: Product] = [:]
     private var updatesTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
     private var debugGrant: Bool {
         get { UserDefaults.standard.bool(forKey: "merchant.debugGrant") }
         set { UserDefaults.standard.set(newValue, forKey: "merchant.debugGrant") }
+    }
+
+    var loadedProducts: [Product] {
+        Array(productsByRawID.values)
+    }
+
+    func product(for id: String) -> Product? {
+        if let cached = productsByRawID[id] { return cached }
+        if let known = ProductID(rawValue: id) { return products[known] }
+        return nil
+    }
+
+    private func storeLoaded(_ loaded: [Product]) {
+        guard !loaded.isEmpty else { return }
+        for product in loaded {
+            productsByRawID[product.id] = product
+            if let known = ProductID(rawValue: product.id) {
+                products[known] = product
+            }
+        }
+        prices = products.mapValues(\.displayPrice)
+        plans = products.mapValues { product in
+            let subscription = product.subscription?.subscriptionPeriod
+            let unit = subscription.map { Self.unit(for: $0) } ?? "—"
+            let trial = product.subscription?.introductoryOffer?.paymentMode == .freeTrial ? product.subscription?.introductoryOffer?.period.value : nil
+            return PlanDisplay(price: product.displayPrice, unit: unit, trialDays: trial)
+        }
+    }
+
+    func loadProducts(ids: [String], timeout: TimeInterval = 10) async -> [Product] {
+        let requested = ids.isEmpty ? ProductID.allCases.map(\.rawValue) : ids
+        let cached = requested.compactMap { product(for: $0) }
+        if cached.count == requested.count && !cached.isEmpty {
+            return cached
+        }
+        let fetched = await withTaskGroup(of: [Product]?.self) { group -> [Product] in
+            group.addTask {
+                (try? await Product.products(for: requested)) ?? []
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeout))
+                return nil
+            }
+            for await outcome in group {
+                group.cancelAll()
+                if let list = outcome {
+                    return list
+                }
+                return []
+            }
+            return []
+        }
+        if !fetched.isEmpty {
+            storeLoaded(fetched)
+            Merchant.log("products loaded on demand: \(fetched.map(\.id))")
+            return fetched
+        }
+        // Fallback to any already-preloaded products if the on-demand call timed out or returned empty
+        if !cached.isEmpty {
+            return cached
+        }
+        return loadedProducts
     }
 
     private init() {}
@@ -80,14 +143,7 @@ final class Merchant: PurchaseService {
                         delay = min(delay * 2, 60)
                         continue
                     }
-                    products = Dictionary(uniqueKeysWithValues: loaded.compactMap { product in ProductID(rawValue: product.id).map { ($0, product) } })
-                    prices = products.mapValues(\.displayPrice)
-                    plans = products.mapValues { product in
-                        let subscription = product.subscription?.subscriptionPeriod
-                        let unit = subscription.map { Self.unit(for: $0) } ?? "—"
-                        let trial = product.subscription?.introductoryOffer?.paymentMode == .freeTrial ? product.subscription?.introductoryOffer?.period.value : nil
-                        return PlanDisplay(price: product.displayPrice, unit: unit, trialDays: trial)
-                    }
+                    storeLoaded(loaded)
                     Merchant.log("products loaded: \(prices)")
                     break
                 } catch {
@@ -101,24 +157,33 @@ final class Merchant: PurchaseService {
 
     func refreshEntitlement() async {
         var active = false
+        let configuredIDs = Set(RemoteConfiguration.shared.value.paywall.plans.compactMap(\.productID))
         for await result in Transaction.currentEntitlements {
             guard case .verified(let transaction) = result,
                   transaction.revocationDate == nil,
                   transaction.expirationDate.map({ $0 > Date() }) ?? true else { continue }
-            if ProductID(rawValue: transaction.productID) != nil { active = true }
+            if ProductID(rawValue: transaction.productID) != nil || configuredIDs.contains(transaction.productID) {
+                active = true
+            }
         }
         isPremium = active || debugGrant
     }
 
     func purchase(_ item: ProductID) async throws {
         let product: Product
-        if let cached = products[item] {
+        if let cached = products[item] ?? productsByRawID[item.rawValue] {
             product = cached
         } else if let loaded = try? await Product.products(for: [item.rawValue]).first {
+            storeLoaded([loaded])
             product = loaded
         } else {
             throw MerchantFailure.failed
         }
+        try await purchase(product)
+    }
+
+    func purchase(_ product: Product) async throws {
+        storeLoaded([product])
         do {
             switch try await product.purchase() {
             case .success(let verification):
@@ -126,12 +191,12 @@ final class Merchant: PurchaseService {
                 await refreshEntitlement()
                 await transaction.finish()
                 Telemetry.shared.logPurchase(product)
-                Merchant.log("purchase success: \(item.rawValue)")
+                Merchant.log("purchase success: \(product.id)")
             case .userCancelled:
-                Merchant.log("purchase cancelled: \(item.rawValue)")
+                Merchant.log("purchase cancelled: \(product.id)")
                 throw MerchantFailure.cancelled
             case .pending:
-                Merchant.log("purchase pending: \(item.rawValue)")
+                Merchant.log("purchase pending: \(product.id)")
                 throw MerchantFailure.pending
             @unknown default:
                 throw MerchantFailure.failed

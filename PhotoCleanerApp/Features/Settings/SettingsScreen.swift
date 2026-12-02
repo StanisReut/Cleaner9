@@ -28,16 +28,7 @@ enum RestoreResult { case restored, none, failed }
     var busy = false
     var willRenew: Bool?
     private var externalEntitlement = false
-    private var updates: Task<Void, Never>?
-    private init() {
-        updates = Task { [weak self] in
-            for await result in Transaction.updates {
-                if case .verified(let transaction) = result {
-                    await self?.refresh(); await transaction.finish()
-                }
-            }
-        }
-    }
+    private init() {}
     func refresh() async {
         await Merchant.shared.refreshEntitlement()
         var expires: Date?

@@ -14,23 +14,34 @@ final class PurchaseCoordinator: ObservableObject {
     private var task: Task<Void, Never>?
 
     func load(productIDs: [String], timeout: TimeInterval) {
-        guard !productIDs.isEmpty else { products = []; loading = false; return }
+        let requested = productIDs.isEmpty ? ProductID.allCases.map(\.rawValue) : productIDs
+        let cached = Merchant.shared.loadedProducts
+        if !cached.isEmpty {
+            products = cached
+            loading = false
+            // Refresh silently in background if any requested product is missing from cache
+            let cachedIDs = Set(cached.map(\.id))
+            if requested.allSatisfy({ cachedIDs.contains($0) }) { return }
+        }
         task?.cancel()
-        loading = true
+        loading = cached.isEmpty
         task = Task {
-            let result = await withTaskGroup(of: [Product].self) { group in
-                group.addTask { (try? await Product.products(for: productIDs)) ?? [] }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(timeout))
-                    return []
-                }
-                return await group.next() ?? []
-            }
+            var result = await Merchant.shared.loadProducts(ids: requested, timeout: timeout)
             guard !Task.isCancelled else { return }
-            products = result
+            if result.isEmpty {
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                result = await Merchant.shared.loadProducts(ids: requested, timeout: timeout)
+                guard !Task.isCancelled else { return }
+            }
+            if !result.isEmpty {
+                products = result
+            } else if !Merchant.shared.loadedProducts.isEmpty {
+                products = Merchant.shared.loadedProducts
+            }
             loading = false
             #if !DEBUG
-            if result.isEmpty && !productIDs.isEmpty { alert = .loadFailed }
+            if products.isEmpty && !requested.isEmpty { alert = .loadFailed }
             #endif
         }
     }
@@ -90,9 +101,8 @@ final class PurchaseCoordinator: ObservableObject {
         Telemetry.shared.track(.paywallCheckoutInitiated, parameters: ["paywall_version": paywallVersion, "source": source.rawValue, "product_id": product.id])
         Task {
             defer { Veil.shared.hide() }
-            guard let item = ProductID(rawValue: product.id) else { alert = .failed; return }
             do {
-                try await Merchant.shared.purchase(item)
+                try await Merchant.shared.purchase(product)
                 Tactile.success(); premium = Merchant.shared.isPremium
                 await PurchaseState.shared.refresh()
                 onPurchased?()
@@ -229,10 +239,11 @@ struct PaywallScreen: View {
             case .loadFailed:
                 return Alert(
                     title: Text("Couldn't load plans"),
-                    message: Text(""),
-                    dismissButton: .default(Text("Try again")) {
+                    message: Text("Check your connection and try again."),
+                    primaryButton: .default(Text("Try again")) {
                         purchases.load(productIDs: configuration.plans.compactMap(\.productID), timeout: configuration.productLoadTimeout)
-                    }
+                    },
+                    secondaryButton: .cancel(Text("Cancel"))
                 )
             case .pending:
                 return Alert(
@@ -273,315 +284,333 @@ struct PaywallScreen: View {
     }
 
     private var paywallBodyA: some View {
-        ZStack {
-            // Background deep blue gradient from Figma A
-            LinearGradient(
-                stops: [
-                    .init(color: Color(hex: 0x327ED7), location: 0.0),
-                    .init(color: Color(hex: 0x092B61), location: 0.45),
-                    .init(color: Color(hex: 0x06172F), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+        GeometryReader { geo in
+            let isCompact = geo.size.height < 720
+            let collageMaxHeight: CGFloat = isCompact ? max(84, min(124, geo.size.height * 0.175)) : 176
 
-            VStack(spacing: 0) {
-                // Top close button
-                HStack {
-                    Spacer()
-                    Button(action: close) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 32, height: 32)
-                            .background(Color.white.opacity(0.18), in: Circle())
+            ZStack {
+                // Background deep blue gradient from Figma A
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(hex: 0x327ED7), location: 0.0),
+                        .init(color: Color(hex: 0x092B61), location: 0.45),
+                        .init(color: Color(hex: 0x06172F), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    // Top close button
+                    HStack {
+                        Spacer()
+                        Button(action: close) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .frame(width: 32, height: 32)
+                                .background(Color.white.opacity(0.18), in: Circle())
+                        }
+                        .buttonStyle(BackButtonStyle())
+                        .accessibilityLabel("Close")
                     }
-                    .buttonStyle(BackButtonStyle())
-                    .accessibilityLabel("Close")
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
+                    .padding(.horizontal, 20)
+                    .padding(.top, isCompact ? 4 : 8)
 
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 16) {
-                        // Top 3D floating collage
-                        Image("PaywallCollage")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: 336, maxHeight: 176)
-                            .padding(.top, -6)
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: isCompact ? 10 : 16) {
+                            // Top 3D floating collage
+                            Image("PaywallCollage")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 336, maxHeight: collageMaxHeight)
+                                .padding(.top, -6)
 
-                        // Headline
-                        Text(configuration.title.isEmpty ? "Make room for more" : configuration.title)
-                            .font(Palette.font(26, .bold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
+                            // Headline
+                            Text(configuration.title.isEmpty ? "Make room for more" : configuration.title)
+                                .font(Palette.font(isCompact ? 22 : 26, .bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 20)
+
+                            // Three benefits with cyan checkmark
+                            VStack(alignment: .leading, spacing: isCompact ? 5 : 8) {
+                                benefitRow("Clean photos & videos", compact: isCompact)
+                                benefitRow("Organize contacts & calendar", compact: isCompact)
+                                benefitRow("Access security checks", compact: isCompact)
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, isCompact ? 2 : 4)
+
+                            // Plans list
+                            VStack(spacing: isCompact ? 8 : 10) {
+                                planRow(id: "week", title: "Week", subtitle: "3 days free", price: "$9.99", unit: "/ week", badge: nil, compact: isCompact)
+                                planRow(id: "month", title: "Month", subtitle: "Billed monthly", price: "$19.99", unit: "/ month", badge: nil, compact: isCompact)
+                                planRow(id: "year", title: "Year", subtitle: nil, price: "$49.99", unit: "/ year", badge: "Save 79%", compact: isCompact)
+                            }
                             .padding(.horizontal, 20)
 
-                        // Three benefits with cyan checkmark
-                        VStack(alignment: .leading, spacing: 8) {
-                            benefitRow("Clean photos & videos")
-                            benefitRow("Organize contacts & calendar")
-                            benefitRow("Access security checks")
+                            // Billing disclosure
+                            Text(disclosureText)
+                                .font(Palette.font(isCompact ? 12 : 13))
+                                .foregroundStyle(Color(hex: 0xB4CCE8))
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(isCompact ? 2 : 3)
+                                .padding(.horizontal, 24)
+                                .padding(.top, isCompact ? 2 : 4)
+                                .padding(.bottom, isCompact ? 6 : 8)
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 4)
+                    }
 
-                        // Plans list
-                        VStack(spacing: 10) {
-                            planRow(id: "week", title: "Week", subtitle: "3 days free", price: "$9.99", unit: "/ week", badge: nil)
-                            planRow(id: "month", title: "Month", subtitle: "Billed monthly", price: "$19.99", unit: "/ month", badge: nil)
-                            planRow(id: "year", title: "Year", subtitle: nil, price: "$49.99", unit: "/ year", badge: "Save 79%")
+                    // Fixed bottom CTA container: always in the same place + pulsating
+                    VStack(spacing: isCompact ? 8 : 12) {
+                        Button(action: handlePurchase) {
+                            Text(isTrialSelected ? "Start free trial" : "Continue")
+                                .font(Palette.font(17, .semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: isCompact ? 50 : 56)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color(hex: 0x0051C7), Color(hex: 0x4B8DE4)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 16)
+                                )
+                                .shadow(color: Color(hex: 0x0051C7).opacity(pulse ? 0.6 : 0.25), radius: pulse ? 14 : 6, y: 4)
+                                .scaleEffect(pulse ? 1.025 : 1.0)
+                                .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
                         }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .accessibilityLabel(isTrialSelected ? "Start free trial" : "Continue")
+                        .accessibilityIdentifier("Paywall CTA")
                         .padding(.horizontal, 20)
+                        .onAppear { pulse = true }
 
-                        // Billing disclosure
-                        Text(disclosureText)
-                            .font(Palette.font(13))
-                            .foregroundStyle(Color(hex: 0xB4CCE8))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 24)
-                            .padding(.top, 4)
-                            .padding(.bottom, 8)
+                        // Footer links
+                        HStack(spacing: 20) {
+                            Button("Terms of Use") { legalLink("terms", configuration.termsURL) }
+                            Button("Privacy Policy") { legalLink("privacy", configuration.privacyURL) }
+                            Button("Restore") { purchases.restore(productIDs: configuration.plans.compactMap(\.productID)) }
+                        }
+                        .font(Palette.font(13))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .padding(.bottom, isCompact ? 10 : 16)
                     }
-                }
-
-                // Fixed bottom CTA container: always in the same place + pulsating
-                VStack(spacing: 12) {
-                    Button(action: handlePurchase) {
-                        Text(isTrialSelected ? "Start free trial" : "Continue")
-                            .font(Palette.font(17, .semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 56)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color(hex: 0x0051C7), Color(hex: 0x4B8DE4)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                ),
-                                in: RoundedRectangle(cornerRadius: 16)
-                            )
-                            .shadow(color: Color(hex: 0x0051C7).opacity(pulse ? 0.6 : 0.25), radius: pulse ? 14 : 6, y: 4)
-                            .scaleEffect(pulse ? 1.025 : 1.0)
-                            .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityLabel(isTrialSelected ? "Start free trial" : "Continue")
-                    .accessibilityIdentifier("Paywall CTA")
-                    .padding(.horizontal, 20)
-                    .onAppear { pulse = true }
-
-                    // Footer links
-                    HStack(spacing: 20) {
-                        Button("Terms of Use") { legalLink("terms", configuration.termsURL) }
-                        Button("Privacy Policy") { legalLink("privacy", configuration.privacyURL) }
-                        Button("Restore") { purchases.restore(productIDs: configuration.plans.compactMap(\.productID)) }
-                    }
-                    .font(Palette.font(13))
-                    .foregroundStyle(Color.white.opacity(0.65))
-                    .padding(.bottom, 16)
                 }
             }
         }
     }
 
     private var paywallBodyB: some View {
-        ZStack {
-            // Light sky pastel gradient from Figma B
-            LinearGradient(
-                stops: [
-                    .init(color: Color(hex: 0xBBDFFF), location: 0.0),
-                    .init(color: Color(hex: 0xEFF5FF), location: 0.35),
-                    .init(color: Color(hex: 0xF7FAFF), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+        GeometryReader { geo in
+            let isCompact = geo.size.height < 720
+            let illustrationHeight: CGFloat = isCompact ? max(76, min(104, geo.size.height * 0.145)) : 136
 
-            VStack(spacing: 0) {
-                // Top close button
-                HStack {
-                    Spacer()
-                    Button(action: close) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(Color(hex: 0x505E70))
-                            .frame(width: 32, height: 32)
-                            .background(Color.white.opacity(0.85), in: Circle())
-                            .overlay(Circle().stroke(Color(hex: 0x0048AE).opacity(0.08), lineWidth: 1))
-                    }
-                    .buttonStyle(BackButtonStyle())
-                    .accessibilityLabel("Close")
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
+            ZStack {
+                // Light sky pastel gradient from Figma B
+                LinearGradient(
+                    stops: [
+                        .init(color: Color(hex: 0xBBDFFF), location: 0.0),
+                        .init(color: Color(hex: 0xEFF5FF), location: 0.35),
+                        .init(color: Color(hex: 0xF7FAFF), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
 
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 14) {
-                        // Top 3D illustration from Figma
-                        Image("PaywallIllustrationB")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: 336, maxHeight: 136)
-                            .padding(.top, -6)
-
-                        // Value Headline
-                        VStack(spacing: 6) {
-                            Text("Unlock more")
-                                .font(Palette.font(28, .bold))
-                                .foregroundStyle(Color(hex: 0x0048AE))
-
-                            Text("with Cleaner Premium")
-                                .font(Palette.font(16))
+                VStack(spacing: 0) {
+                    // Top close button
+                    HStack {
+                        Spacer()
+                        Button(action: close) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(Color(hex: 0x505E70))
+                                .frame(width: 32, height: 32)
+                                .background(Color.white.opacity(0.85), in: Circle())
+                                .overlay(Circle().stroke(Color(hex: 0x0048AE).opacity(0.08), lineWidth: 1))
                         }
-                        .multilineTextAlignment(.center)
-
-                        // Premium benefits
-                        VStack(spacing: 10) {
-                            Text("Premium benefits")
-                                .font(Palette.font(16, .semibold))
-                                .foregroundStyle(Color(hex: 0x0048AE))
-
-                            VStack(alignment: .leading, spacing: 8) {
-                                benefitRowB("Clean photos & videos")
-                                benefitRowB("Organize contacts & calendar")
-                                benefitRowB("Access security checks")
-                            }
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 2)
-
-                        // Plans (3 cards horizontal: Week, Year, Month)
-                        HStack(spacing: 8) {
-                            planCardB(
-                                id: "week",
-                                title: "Week",
-                                price: livePriceDetail(for: "week")?.price ?? "$9.99",
-                                unit: "/ week",
-                                detail: "3-day\nfree trial",
-                                isBadge: false
-                            )
-                            planCardB(
-                                id: "year",
-                                title: "Year",
-                                price: livePriceDetail(for: "year")?.price ?? "$49.99",
-                                unit: "/ year",
-                                detail: "Save 79%",
-                                isBadge: true
-                            )
-                            planCardB(
-                                id: "month",
-                                title: "Month",
-                                price: livePriceDetail(for: "month")?.price ?? "$19.99",
-                                unit: "/ month",
-                                detail: "Billed\nmonthly",
-                                isBadge: false
-                            )
-                        }
-                        .padding(.horizontal, 20)
-
-                        // Billing disclosure
-                        Text(disclosureTextB)
-                            .font(Palette.font(13))
-                            .foregroundStyle(Color(hex: 0x505E70))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 24)
-                            .padding(.top, 4)
-                            .padding(.bottom, 6)
+                        .buttonStyle(BackButtonStyle())
+                        .accessibilityLabel("Close")
                     }
-                }
-
-                // Fixed bottom CTA container: always in the same place + pulsating
-                VStack(spacing: 12) {
-                    Button(action: handlePurchase) {
-                        Text(isTrialSelected ? "Start free trial" : "Continue")
-                            .font(Palette.font(17, .semibold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 56)
-                            .background(Color(hex: 0x0048AE), in: RoundedRectangle(cornerRadius: 16))
-                            .shadow(color: Color(hex: 0x0048AE).opacity(pulse ? 0.45 : 0.2), radius: pulse ? 12 : 6, y: 4)
-                            .scaleEffect(pulse ? 1.025 : 1.0)
-                            .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
-                    }
-                    .buttonStyle(PrimaryButtonStyle())
-                    .accessibilityLabel(isTrialSelected ? "Start free trial" : "Continue")
-                    .accessibilityIdentifier("Paywall CTA")
                     .padding(.horizontal, 20)
-                    .onAppear { pulse = true }
+                    .padding(.top, isCompact ? 4 : 8)
 
-                    // Footer links
-                    HStack(spacing: 24) {
-                        Button("Terms of Use") { legalLink("terms", configuration.termsURL) }
-                        Button("Restore") { purchases.restore(productIDs: configuration.plans.compactMap(\.productID)) }
-                        Button("Privacy Policy") { legalLink("privacy", configuration.privacyURL) }
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: isCompact ? 10 : 14) {
+                            // Top 3D illustration from Figma
+                            Image("PaywallIllustrationB")
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 336, maxHeight: illustrationHeight)
+                                .padding(.top, -6)
+
+                            // Value Headline
+                            VStack(spacing: isCompact ? 3 : 6) {
+                                Text("Unlock more")
+                                    .font(Palette.font(isCompact ? 24 : 28, .bold))
+                                    .foregroundStyle(Color(hex: 0x0048AE))
+
+                                Text("with Cleaner Premium")
+                                    .font(Palette.font(isCompact ? 14 : 16))
+                                    .foregroundStyle(Color(hex: 0x505E70))
+                            }
+                            .multilineTextAlignment(.center)
+
+                            // Premium benefits
+                            VStack(spacing: isCompact ? 6 : 10) {
+                                Text("Premium benefits")
+                                    .font(Palette.font(isCompact ? 14 : 16, .semibold))
+                                    .foregroundStyle(Color(hex: 0x0048AE))
+
+                                VStack(alignment: .leading, spacing: isCompact ? 5 : 8) {
+                                    benefitRowB("Clean photos & videos", compact: isCompact)
+                                    benefitRowB("Organize contacts & calendar", compact: isCompact)
+                                    benefitRowB("Access security checks", compact: isCompact)
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 2)
+
+                            // Plans (3 cards horizontal: Week, Year, Month)
+                            HStack(spacing: 8) {
+                                planCardB(
+                                    id: "week",
+                                    title: "Week",
+                                    price: livePriceDetail(for: "week")?.price ?? "$9.99",
+                                    unit: livePriceDetail(for: "week")?.unit ?? "/ week",
+                                    detail: "3-day\nfree trial",
+                                    isBadge: false,
+                                    compact: isCompact
+                                )
+                                planCardB(
+                                    id: "year",
+                                    title: "Year",
+                                    price: livePriceDetail(for: "year")?.price ?? "$49.99",
+                                    unit: livePriceDetail(for: "year")?.unit ?? "/ year",
+                                    detail: "Save 79%",
+                                    isBadge: true,
+                                    compact: isCompact
+                                )
+                                planCardB(
+                                    id: "month",
+                                    title: "Month",
+                                    price: livePriceDetail(for: "month")?.price ?? "$19.99",
+                                    unit: livePriceDetail(for: "month")?.unit ?? "/ month",
+                                    detail: "Billed\nmonthly",
+                                    isBadge: false,
+                                    compact: isCompact
+                                )
+                            }
+                            .padding(.horizontal, 20)
+
+                            // Billing disclosure
+                            Text(disclosureTextB)
+                                .font(Palette.font(isCompact ? 12 : 13))
+                                .foregroundStyle(Color(hex: 0x505E70))
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(isCompact ? 2 : 3)
+                                .padding(.horizontal, 24)
+                                .padding(.top, isCompact ? 2 : 4)
+                                .padding(.bottom, 6)
+                        }
                     }
-                    .font(Palette.font(13))
-                    .foregroundStyle(Color(hex: 0x718096))
-                    .padding(.bottom, 16)
+
+                    // Fixed bottom CTA container: always in the same place + pulsating
+                    VStack(spacing: isCompact ? 8 : 12) {
+                        Button(action: handlePurchase) {
+                            Text(isTrialSelected ? "Start free trial" : "Continue")
+                                .font(Palette.font(17, .semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: isCompact ? 50 : 56)
+                                .background(Color(hex: 0x0048AE), in: RoundedRectangle(cornerRadius: 16))
+                                .shadow(color: Color(hex: 0x0048AE).opacity(pulse ? 0.45 : 0.2), radius: pulse ? 12 : 6, y: 4)
+                                .scaleEffect(pulse ? 1.025 : 1.0)
+                                .animation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true), value: pulse)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .accessibilityLabel(isTrialSelected ? "Start free trial" : "Continue")
+                        .accessibilityIdentifier("Paywall CTA")
+                        .padding(.horizontal, 20)
+                        .onAppear { pulse = true }
+
+                        // Footer links
+                        HStack(spacing: 24) {
+                            Button("Terms of Use") { legalLink("terms", configuration.termsURL) }
+                            Button("Restore") { purchases.restore(productIDs: configuration.plans.compactMap(\.productID)) }
+                            Button("Privacy Policy") { legalLink("privacy", configuration.privacyURL) }
+                        }
+                        .font(Palette.font(13))
+                        .foregroundStyle(Color(hex: 0x718096))
+                        .padding(.bottom, isCompact ? 10 : 16)
+                    }
                 }
             }
         }
     }
 
-    private func benefitRowB(_ text: String) -> some View {
+    private func benefitRowB(_ text: String, compact: Bool = false) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "checkmark")
-                .font(.system(size: 14, weight: .bold))
+                .font(.system(size: compact ? 12 : 14, weight: .bold))
                 .foregroundStyle(Color(hex: 0x0048AE))
             Text(text)
-                .font(Palette.font(15))
+                .font(Palette.font(compact ? 14 : 15))
                 .foregroundStyle(Color(hex: 0x172B4D))
             Spacer()
         }
     }
 
-    private func planCardB(id: String, title: String, price: String, unit: String, detail: String, isBadge: Bool) -> some View {
+    private func planCardB(id: String, title: String, price: String, unit: String, detail: String, isBadge: Bool, compact: Bool = false) -> some View {
         let isSelected = selectedPlan == id
+        let isLoadingPrice = purchases.loading && livePriceDetail(for: id) == nil
         return Button(action: {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
                 selectedPlan = id
             }
             Tactile.select()
             Telemetry.shared.track(.paywallPlanSelected, parameters: ["paywall_version": "b", "source": source.rawValue, "subscription_period": subscriptionPeriod(for: id)])
-            handlePurchase()
         }) {
             VStack(spacing: 0) {
                 Text(title)
-                    .font(Palette.font(16, .semibold))
+                    .font(Palette.font(compact ? 15 : 16, .semibold))
                     .foregroundStyle(isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x1A202C))
-                    .padding(.top, 16)
+                    .padding(.top, compact ? 12 : 16)
 
                 Spacer(minLength: 4)
 
-                Text(price)
-                    .font(Palette.font(24, .bold))
-                    .foregroundStyle(isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x1A202C))
-                    .minimumScaleFactor(0.8)
-                    .lineLimit(1)
+                if isLoadingPrice {
+                    ProgressView()
+                        .tint(Color(hex: 0x0048AE))
+                } else {
+                    Text(price)
+                        .font(Palette.font(compact ? 20 : 24, .bold))
+                        .foregroundStyle(isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x1A202C))
+                        .minimumScaleFactor(0.8)
+                        .lineLimit(1)
 
-                Text(unit)
-                    .font(Palette.font(15))
-                    .foregroundStyle(isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x718096))
-                    .padding(.top, 2)
+                    Text(unit)
+                        .font(Palette.font(compact ? 13 : 15))
+                        .foregroundStyle(isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x718096))
+                        .padding(.top, 2)
+                }
 
                 Spacer(minLength: 6)
 
                 Text(detail)
-                    .font(Palette.font(14, (isBadge || isSelected) ? .semibold : .regular))
+                    .font(Palette.font(compact ? 12 : 14, (isBadge || isSelected) ? .semibold : .regular))
                     .foregroundStyle(isBadge || isSelected ? Color(hex: 0x0048AE) : Color(hex: 0x5C6E8A))
                     .multilineTextAlignment(.center)
                     .lineSpacing(2)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, compact ? 12 : 16)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 184)
+            .frame(height: compact ? 148 : 184)
             .background(
                 isSelected ? Color(hex: 0xEEF5FF) : Color.white,
                 in: RoundedRectangle(cornerRadius: 18)
@@ -612,19 +641,19 @@ struct PaywallScreen: View {
         }
     }
 
-    private func benefitRow(_ text: String) -> some View {
-        HStack(spacing: 12) {
+    private func benefitRow(_ text: String, compact: Bool = false) -> some View {
+        HStack(spacing: compact ? 10 : 12) {
             Text("✓")
-                .font(Palette.font(16, .bold))
+                .font(Palette.font(compact ? 14 : 16, .bold))
                 .foregroundStyle(Color(hex: 0x83C5FF))
             Text(text)
-                .font(Palette.font(16))
+                .font(Palette.font(compact ? 14 : 16))
                 .foregroundStyle(.white)
             Spacer()
         }
     }
 
-    private func planRow(id: String, title: String, subtitle: String?, price: String, unit: String, badge: String?) -> some View {
+    private func planRow(id: String, title: String, subtitle: String?, price: String, unit: String, badge: String?, compact: Bool = false) -> some View {
         let isSelected = selectedPlan == id
         let liveDetail = livePriceDetail(for: id)
 
@@ -634,13 +663,12 @@ struct PaywallScreen: View {
             }
             Tactile.select()
             Telemetry.shared.track(.paywallPlanSelected, parameters: ["paywall_version": "a", "source": source.rawValue, "subscription_period": subscriptionPeriod(for: id)])
-            handlePurchase()
         }) {
             HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: compact ? 2 : 3) {
                     HStack(spacing: 8) {
                         Text(title)
-                            .font(Palette.font(18, .semibold))
+                            .font(Palette.font(compact ? 16 : 18, .semibold))
                             .foregroundStyle(.white)
                         if let badge {
                             Text(badge)
@@ -660,22 +688,27 @@ struct PaywallScreen: View {
                     }
                     if let sub = subtitle {
                         Text(sub)
-                            .font(Palette.font(13))
+                            .font(Palette.font(compact ? 12 : 13))
                             .foregroundStyle(id == "week" ? Color(hex: 0x83C5FF) : Color.white.opacity(0.7))
                     }
                 }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(liveDetail?.price ?? price)
-                        .font(Palette.font(18, .semibold))
-                        .foregroundStyle(.white)
-                    Text(liveDetail?.unit ?? unit)
-                        .font(Palette.font(13))
-                        .foregroundStyle(Color.white.opacity(0.7))
+                if purchases.loading && liveDetail == nil {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(liveDetail?.price ?? price)
+                            .font(Palette.font(compact ? 16 : 18, .semibold))
+                            .foregroundStyle(.white)
+                        Text(liveDetail?.unit ?? unit)
+                            .font(Palette.font(compact ? 12 : 13))
+                            .foregroundStyle(Color.white.opacity(0.7))
+                    }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.vertical, compact ? 10 : 14)
             .background(
                 isSelected ? Color(hex: 0x4A9BFA).opacity(0.64) : Color.white.opacity(0.12),
                 in: RoundedRectangle(cornerRadius: 16)
@@ -690,7 +723,10 @@ struct PaywallScreen: View {
     }
 
     private var isTrialSelected: Bool {
-        selectedPlan == "week"
+        if let intro = selectedProduct?.subscription?.introductoryOffer {
+            return intro.paymentMode == .freeTrial
+        }
+        return selectedPlan == "week"
     }
 
     private var disclosureText: String {
@@ -760,9 +796,13 @@ struct PaywallScreen: View {
 
     private var selectedProduct: Product? {
         if let plan = configuration.plans.first(where: { $0.id == selectedPlan }),
-           let productID = plan.productID,
-           let match = purchases.products.first(where: { $0.id == productID }) {
-            return match
+           let productID = plan.productID {
+            if let match = purchases.products.first(where: { $0.id == productID }) {
+                return match
+            }
+            if let cached = Merchant.shared.product(for: productID) {
+                return cached
+            }
         }
         let targetID: String = switch selectedPlan {
         case "week": ProductID.weekly.rawValue
@@ -770,7 +810,10 @@ struct PaywallScreen: View {
         case "year": ProductID.yearly.rawValue
         default: ""
         }
-        return purchases.products.first(where: { $0.id == targetID || $0.id.contains(selectedPlan) })
+        if let match = purchases.products.first(where: { $0.id == targetID || $0.id.contains(selectedPlan) }) {
+            return match
+        }
+        return Merchant.shared.product(for: targetID)
     }
 
     private func close() {
